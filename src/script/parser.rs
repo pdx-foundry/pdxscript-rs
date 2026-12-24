@@ -255,7 +255,11 @@ pub(super) fn build(tape: &Tape<'_>, file: &str) -> Document {
             let span = lines.span(diagnostic.span.start, diagnostic.span.end);
             let text = match diagnostic.kind {
                 Repair::StrayClosingBrace => "}".into(),
-                Repair::UnclosedAtEof => "{".into(),
+                Repair::MissingValue
+                | Repair::UnexpectedToken
+                | Repair::UnterminatedString
+                | Repair::InvalidToken => unreachable!("invalid syntax cannot produce a tape"),
+                Repair::UnclosedAtEof | Repair::MissingClosingBrace => "{".into(),
                 Repair::OperatorLessEntry => {
                     let key = &tape.source()[diagnostic.span.clone()];
                     key.strip_prefix('"')
