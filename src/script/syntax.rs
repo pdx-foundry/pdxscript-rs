@@ -87,7 +87,7 @@ impl Parse<'_> {
     pub fn diagnostics(&self) -> &[TapeDiagnostic] {
         &self.diagnostics
     }
-    /// Fatal diagnostic before a caller supplies a file label.
+    /// Error preventing tape and document projection, before a caller supplies a file label.
     pub fn error(&self) -> Option<&SyntaxError> {
         self.failure.as_ref()
     }
@@ -120,7 +120,11 @@ pub fn parse_syntax(source: &str, mode: Mode) -> Parse<'_> {
         Mode::Plain => grammar::events(source),
     };
     let (diagnostics, failure) = match result {
-        Ok((events, repairs)) => {
+        Ok(grammar::Output {
+            events,
+            diagnostics: repairs,
+            failure,
+        }) => {
             for event in events {
                 let at = match &event {
                     Event::Start(_, at) => *at,
@@ -142,7 +146,7 @@ pub fn parse_syntax(source: &str, mode: Mode) -> Parse<'_> {
                 }
             }
             trivia(&mut builder, &source[offset..]);
-            (repairs, None)
+            (repairs, failure)
         }
         Err(error) => {
             builder.start_node(Script::kind_to_raw(Kind::Error));

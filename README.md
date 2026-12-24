@@ -28,8 +28,11 @@ let document = tree.to_document("example.txt")?;
 ```
 
 The Rowan tree retains comments, whitespace, semicolons and a leading BOM. Input length must fit
-32-bit byte offsets. Check `diagnostics()` for repairs and `error()` for a fatal error. A fatal
-error leaves the complete text under one error node. `to_tape(file)` projects the tree into
+32-bit byte offsets. Check `diagnostics()` for repairs and their byte ranges. The parser keeps
+malformed items in error nodes and resumes at the next item. If a keyed block is still open
+at end of input, an equally indented block assignment on a later line can start a sibling.
+Balanced blocks ignore indentation. Check `error()` for failures that prevent projection.
+Exceeding the nesting limit leaves the complete text under one error node. `to_tape(file)` projects the tree into
 borrowed structural tokens with linked delimiters. `to_document(file)` builds the owned document
 from that tape. The standalone `parse_tape` and `parse` functions use the same plain tree.
 

@@ -83,8 +83,7 @@ impl Token {
 pub struct TapeDiagnostic {
     /// Repair category.
     pub kind: Repair,
-    /// Source bytes that caused the repair: the stray `}`, the key or `{` of an unclosed body,
-    /// or the key that lacked an operator.
+    /// Half-open UTF-8 byte range of the affected source.
     pub span: Range<usize>,
 }
 

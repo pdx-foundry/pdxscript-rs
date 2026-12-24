@@ -1,7 +1,7 @@
 use pdxscript::{
     ErrorKind, MAX_NESTING_DEPTH,
     script::{
-        Mode, parse_syntax,
+        Mode, Repair, parse_syntax,
         syntax::{Kind, Value},
     },
 };
@@ -120,6 +120,126 @@ fn depth_boundary_and_fatal_errors() {
         check_bytes(source);
         let tree = parse_syntax(source, Mode::Plain);
         assert!(tree.error().is_some());
-        assert_eq!(tree.syntax().first_child().unwrap().kind(), Kind::Error);
+        assert!(tree.syntax().children().any(|n| n.kind() == Kind::Error));
+        assert!(tree.to_document("test").is_err());
+    }
+}
+
+fn diagnostics(source: &str) -> Vec<(Repair, &str)> {
+    check_bytes(source);
+    parse_syntax(source, Mode::Plain)
+        .diagnostics()
+        .iter()
+        .map(|d| (d.kind, &source[d.span.clone()]))
+        .collect()
+}
+
+#[test]
+fn missing_value_keeps_the_next_entry_in_the_block() {
+    let source = "tech_probe = {\n    cost =\n    tier = 2 # keep\n}";
+    assert_eq!(diagnostics(source), [(Repair::MissingValue, "cost =")]);
+    let tree = parse_syntax(source, Mode::Plain);
+    let entry = tree.root().entries().next().unwrap();
+    let Value::Block(block) = entry.value().unwrap() else {
+        panic!()
+    };
+    let items: Vec<_> = block
+        .syntax()
+        .children()
+        .map(|n| (n.kind(), n.text().to_string()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (Kind::Error, "cost =".into()),
+            (Kind::Entry, "tier = 2".into())
+        ]
+    );
+}
+
+#[test]
+fn only_an_unclosed_block_can_end_before_an_aligned_sibling() {
+    let source = "tech_a = {\n    cost = 2000\n    # missing brace\ntech_b = { tier = 1 }";
+    assert_eq!(
+        diagnostics(source),
+        [(Repair::MissingClosingBrace, "tech_a")]
+    );
+    let tree = parse_syntax(source, Mode::Plain);
+    let entries: Vec<_> = tree.root().entries().collect();
+    assert_eq!(entries.len(), 2);
+    let missing = entries[0]
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == Kind::MissingRBrace)
+        .unwrap();
+    assert_eq!(
+        missing.text_range().start(),
+        entries[1].syntax().text_range().start()
+    );
+    assert_eq!(
+        entries[1].syntax().text().to_string(),
+        "tech_b = { tier = 1 }"
+    );
+    assert_eq!(tree.to_document("test").unwrap().items.len(), 2);
+    let balanced = format!("{source}\n}}");
+    assert!(diagnostics(&balanced).is_empty());
+    assert_eq!(
+        parse_syntax(&balanced, Mode::Plain)
+            .root()
+            .entries()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn stray_brace_and_open_quote_are_separate_errors() {
+    let source = "tech_a = { cost = 2000 } }\nname = \"unfinished text";
+    assert_eq!(
+        diagnostics(source),
+        [
+            (Repair::StrayClosingBrace, "}"),
+            (Repair::UnterminatedString, "name = \"unfinished text")
+        ]
+    );
+    let tree = parse_syntax(source, Mode::Plain);
+    assert_eq!(
+        tree.syntax()
+            .children()
+            .map(|n| n.kind())
+            .collect::<Vec<_>>(),
+        [Kind::Entry, Kind::Error, Kind::Error]
+    );
+}
+
+#[test]
+fn failed_region_and_bad_tokens_do_not_hide_later_entries() {
+    let source = "[[P] a = ] ! ] name = \"é\nnext = yes";
+    assert_eq!(
+        diagnostics(source),
+        [
+            (Repair::InvalidToken, "!"),
+            (Repair::UnexpectedToken, "]"),
+            (Repair::UnterminatedString, "name = \"é")
+        ]
+    );
+    let tree = parse_syntax(source, Mode::Plain);
+    assert_eq!(tree.syntax().first_child().unwrap().kind(), Kind::RawRegion);
+    assert_eq!(
+        tree.root()
+            .entries()
+            .next()
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string(),
+        "next = yes"
+    );
+}
+
+proptest! {
+    #[test]
+    fn mixed_recovery_round_trips(source in r#"([αéa-z]|[ !=?;\n{}\[\]@#"]){0,100}"#) {
+        check_bytes(&source);
     }
 }

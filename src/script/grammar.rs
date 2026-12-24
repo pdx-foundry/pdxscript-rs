@@ -10,18 +10,29 @@ use crate::{
 };
 use std::ops::Range;
 
-pub(super) fn events(source: &str) -> Result<(Vec<Event>, Vec<TapeDiagnostic>), SyntaxError> {
+pub(super) struct Output {
+    pub events: Vec<Event>,
+    pub diagnostics: Vec<TapeDiagnostic>,
+    pub failure: Option<SyntaxError>,
+}
+
+pub(super) fn events(source: &str) -> Result<Output, SyntaxError> {
     let start = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let mut parser = Parser {
         source,
-
+        failure: None,
+        lexical_failure: false,
         events: Vec::with_capacity(source.len() / 6),
         diagnostics: Vec::new(),
         levels: vec![Level::new(Lexer::new(source, start, 1), None)],
         containers: Vec::new(),
     };
     parser.run()?;
-    Ok((parser.events, parser.diagnostics))
+    Ok(Output {
+        events: parser.events,
+        diagnostics: parser.diagnostics,
+        failure: parser.failure,
+    })
 }
 
 const SPACE: u8 = 1;
@@ -50,6 +61,7 @@ pub(crate) enum Lex {
     Close,
     Math,
     Bracket,
+    Invalid,
     Region { negated: bool, body: usize },
 }
 /// A lexical token and its byte range.
@@ -71,6 +83,7 @@ const EMPTY: Lexeme = Lexeme {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LexError {
     pub at: usize,
+    end: usize,
     pub message: &'static str,
 }
 
@@ -111,7 +124,11 @@ impl<'a> Lexer<'a> {
             }
         };
         let start = pos;
-        let fail = |message| LexError { at: start, message };
+        let fail = |message| LexError {
+            at: start,
+            end: start + 1,
+            message,
+        };
         let rest = &bytes[start..];
         let (kind, end) = match first {
             b'{' => (Lex::Open, start + 1),
@@ -156,7 +173,10 @@ impl<'a> Lexer<'a> {
                     return Err(fail("Unexpected delimiter"));
                 }
                 if rest[size - 1] == b'?' && rest.get(size) == Some(&b'=') {
-                    return Err(fail("Unsupported operator '?='"));
+                    return Err(LexError {
+                        end: start + size + 1,
+                        ..fail("Unsupported operator '?='")
+                    });
                 }
                 (Lex::Word, start + size)
             }
@@ -297,6 +317,7 @@ struct OpenContainer {
     keyed: bool,
     headed: bool,
     span: Range<usize>,
+    sibling: Option<(usize, usize)>,
 }
 
 enum Failure {
@@ -312,6 +333,8 @@ impl From<LexError> for Failure {
 
 struct Parser<'a> {
     source: &'a str,
+    failure: Option<SyntaxError>,
+    lexical_failure: bool,
     events: Vec<Event>,
     diagnostics: Vec<TapeDiagnostic>,
     levels: Vec<Level<'a>>,
@@ -337,7 +360,33 @@ impl<'a> Parser<'a> {
             level.replay_len -= 1;
             return Ok(Some(token));
         }
-        level.lexer.next()
+        match level.lexer.next() {
+            Err(e) if level.region.is_none() => {
+                // Lookahead must see a token even on failure, so it can finish
+                // the preceding item and replay the bad token in source order.
+                let lexer = &mut level.lexer;
+                let rest = &lexer.text[e.at..];
+                let end = if rest.starts_with(['"', '[']) || math_open(rest.as_bytes()) {
+                    e.at + rest.find(['\r', '\n']).unwrap_or(rest.len())
+                } else {
+                    e.end
+                };
+                lexer.line += newlines(&lexer.text.as_bytes()[lexer.pos..e.at]);
+                lexer.pos = end;
+                let token = Lexeme {
+                    kind: Lex::Invalid,
+                    start: e.at,
+                    end: lexer.pos,
+                    line: lexer.line,
+                };
+                if !self.lexical_failure {
+                    self.failure = Some(self.error(e.at..e.at, e.message));
+                    self.lexical_failure = true;
+                }
+                Ok(Some(token))
+            }
+            result => result,
+        }
     }
 
     /// Parses items until the document is complete. Grammar state lives in control flow: each
@@ -364,8 +413,27 @@ impl<'a> Parser<'a> {
             match second.kind {
                 Lex::Op(_) => {
                     let Some(value) = self.next()? else {
-                        return Err(Failure::Syntax(second.start..second.end, "Missing value"));
+                        self.bad_item(&[first, second], Repair::MissingValue, "Missing value")?;
+                        continue;
                     };
+                    let next_key = matches!(value.kind, Lex::Word | Lex::Quoted)
+                        && matches!(self.level().following(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)));
+                    if next_key || matches!(value.kind, Lex::Close | Lex::Region { .. }) {
+                        self.bad_item(&[first, second], Repair::MissingValue, "Missing value")?;
+                        carry = Some(value);
+                        continue;
+                    }
+                    if matches!(value.kind, Lex::Invalid | Lex::Bracket | Lex::Op(_)) {
+                        self.bad_item(
+                            &[first, second, value],
+                            self.invalid_kind(value),
+                            "Expected a value",
+                        )?;
+                        continue;
+                    }
+                    if value.kind == Lex::Open {
+                        self.mark_sibling(first);
+                    }
                     self.key(first, Some(second));
                     match value.kind {
                         Lex::Open => self.open(true, None, first, value)?,
@@ -453,15 +521,82 @@ impl<'a> Parser<'a> {
                     span: token.start..token.end,
                 });
             }
-            Lex::Bracket | Lex::Op(_) => {
-                return Err(Failure::Syntax(
-                    token.start..token.end,
+            Lex::Invalid | Lex::Bracket | Lex::Op(_) => {
+                self.bad_item(
+                    &[token],
+                    self.invalid_kind(token),
                     "Expected a key or value",
-                ));
+                )?;
             }
             Lex::Region { body, .. } => self.enter_region(token, body)?,
         }
         Ok(())
+    }
+
+    fn invalid_kind(&self, token: Lexeme) -> Repair {
+        if token.kind != Lex::Invalid {
+            Repair::UnexpectedToken
+        } else if self.source.as_bytes()[token.start] == b'"' {
+            Repair::UnterminatedString
+        } else {
+            Repair::InvalidToken
+        }
+    }
+
+    fn bad_item(
+        &mut self,
+        tokens: &[Lexeme],
+        kind: Repair,
+        message: &'static str,
+    ) -> Result<(), Failure> {
+        let token = tokens.last().expect("offending token");
+        let span = tokens[0].start..token.end;
+        if self.levels.len() > 1 {
+            return Err(Failure::Syntax(token.start..token.end, message));
+        }
+        if self.failure.is_none() {
+            self.failure = Some(self.error(token.start..token.end, message));
+        }
+        self.start(Kind::Error, span.start);
+        for &part in tokens {
+            let leaf = match part.kind {
+                Lex::Word => Kind::Word,
+                Lex::Quoted => Kind::Quoted,
+                Lex::Op(_) => Kind::Operator,
+                _ => Kind::Unknown,
+            };
+            self.leaf(leaf, part);
+        }
+        self.events.push(Event::Finish);
+        self.diagnostics.push(TapeDiagnostic { kind, span });
+        Ok(())
+    }
+
+    // Only use alignment if EOF proves that this parent has no closing brace.
+    fn mark_sibling(&mut self, key: Lexeme) {
+        if self.levels.len() != 1 {
+            return;
+        }
+        let Some(parent) = self.containers.last_mut() else {
+            return;
+        };
+        if !parent.keyed || parent.sibling.is_some() {
+            return;
+        }
+        let indent = |at| {
+            self.source[..at]
+                .rsplit('\n')
+                .next()
+                .unwrap()
+                .trim_start_matches('\u{feff}')
+        };
+        if !self.source[..key.start].ends_with([' ', '\t', '\n']) {
+            return;
+        }
+        let prefix = indent(key.start);
+        if prefix.trim().is_empty() && prefix == indent(parent.span.start) {
+            parent.sibling = Some((self.events.len(), key.start));
+        }
     }
 
     fn enter_region(&mut self, token: Lexeme, body: usize) -> Result<(), Failure> {
@@ -517,7 +652,10 @@ impl<'a> Parser<'a> {
         if let Some(token) = token {
             self.leaf(Kind::RBrace, token);
         } else {
-            self.start(Kind::MissingRBrace, self.source.len());
+            self.start(
+                Kind::MissingRBrace,
+                open.sibling.map_or(self.source.len(), |(_, at)| at),
+            );
             self.events.push(Event::Finish);
         }
         self.events.push(Event::Finish);
@@ -569,6 +707,7 @@ impl<'a> Parser<'a> {
             keyed,
             headed: header.is_some(),
             span: key_token.start..key_token.end,
+            sibling: None,
         });
         Ok(())
     }
@@ -593,10 +732,20 @@ impl<'a> Parser<'a> {
         if self.levels.len() == 1 {
             while let Some(open) = self.containers.pop() {
                 self.diagnostics.push(TapeDiagnostic {
-                    kind: Repair::UnclosedAtEof,
+                    kind: if open.sibling.is_some() {
+                        Repair::MissingClosingBrace
+                    } else {
+                        Repair::UnclosedAtEof
+                    },
                     span: open.span.clone(),
                 });
+                let sibling = open.sibling;
+                let end = self.events.len();
                 self.close(open, None);
+                if let Some((index, _)) = sibling {
+                    let added = self.events.len() - end;
+                    self.events[index..].rotate_right(added);
+                }
             }
             return false;
         }
@@ -641,7 +790,8 @@ impl<'a> Parser<'a> {
     fn recover(&mut self, failure: Failure) -> Result<(), SyntaxError> {
         let innermost = self.levels.len() - 1;
         let lexical = matches!(failure, Failure::Lex(_));
-        for index in 0..self.levels.len() {
+        // Document-level lexical errors become local tokens when reached.
+        for index in 1..self.levels.len() {
             if index == innermost && lexical {
                 break;
             }

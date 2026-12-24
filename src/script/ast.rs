@@ -178,6 +178,16 @@ pub enum Repair {
     UnclosedAtEof,
     /// Inserted an assignment before a same-line entry-shaped block.
     OperatorLessEntry,
+    /// Closed an unmatched block before an aligned sibling.
+    MissingClosingBrace,
+    /// An assignment has no value.
+    MissingValue,
+    /// A token cannot start an item.
+    UnexpectedToken,
+    /// A quoted string has no closing quote.
+    UnterminatedString,
+    /// Other malformed lexical input.
+    InvalidToken,
 }
 /// Parsed source and all applied repairs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
