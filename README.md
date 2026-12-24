@@ -13,11 +13,25 @@ let canonical = serialize(&document.items)?;
 # Ok::<(), pdxscript::SyntaxError>(())
 ```
 
-Script parsing has two layers. `parse_tape` is the parser: it makes every grammar decision, repair,
-region fallback, and error, and returns a flat borrowed `Tape` of byte-range tokens (keys, scalars,
-headers, linked braces, and regions) with no owned strings, scalar classification, or line numbers.
-`parse` builds the owned `Document` from that tape. Both report identical repairs and errors; use the
-tape when a consumer needs speed more than an owned tree.
+Use `parse_syntax` for byte preservation and typed access to the original source.
+
+```rust
+use pdxscript::script::{Mode, parse_syntax};
+
+let source = "# original spelling\ncost = 002\n";
+let tree = parse_syntax(source, Mode::Plain);
+assert_eq!(tree.syntax().text().to_string(), source);
+let entry = tree.root().entries().next().unwrap();
+assert_eq!(entry.value().unwrap().syntax().text().to_string(), "002");
+let document = tree.to_document("example.txt")?;
+# Ok::<(), pdxscript::SyntaxError>(())
+```
+
+The Rowan tree retains comments, whitespace, semicolons and a leading BOM. Input length must fit
+32-bit byte offsets. Check `diagnostics()` for repairs and `error()` for a fatal error. A fatal
+error leaves the complete text under one error node. `to_tape(file)` projects the tree into
+borrowed structural tokens with linked delimiters. `to_document(file)` builds the owned document
+from that tape. The standalone `parse_tape` and `parse` functions use the same plain tree.
 
 `script` provides owned syntax trees, checked constructors, canonical serialization, traversal,
 conditional-region readers, and textual numeral helpers. Repairs (stray closing braces, missing
@@ -43,7 +57,7 @@ knowledge belong to consumers such as Atlas. CWT writing is not implemented.
 
 Both modules share private source scanning and cursor operations. Their token boundaries, scalar
 interpretation, and repair rules remain independent. Source spans use half-open UTF-8 byte offsets
-and one-based lines. A file-leading BOM is removed only at the document boundary. The shared nesting
+and one-based lines. The script tape and owned document omit the leading BOM. The shared nesting
 limit is 1,000 bodies; parsers and script serialization use explicit stacks.
 
 ## Provenance and port choices

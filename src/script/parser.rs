@@ -1,6 +1,6 @@
 //! Owned syntax trees built from the tape.
 use super::{
-    tape::{Lex, Lexer, Tape, Token, TokenKind, line_span, newlines, parse_tape},
+    grammar::{Lex, Lexer, line_span, newlines},
     *,
 };
 use crate::{Span, SyntaxError, source::error};
@@ -136,7 +136,7 @@ fn body_sizes(tape: &Tape<'_>) -> Vec<usize> {
 }
 
 /// Builds the owned tree: owns text, classifies scalars, and attaches line numbers.
-fn build(tape: &Tape<'_>, file: &str) -> Document {
+pub(super) fn build(tape: &Tape<'_>, file: &str) -> Document {
     // Each body's vector is allocated once at its final size, counted in a cheap first pass.
     let sizes = body_sizes(tape);
     let mut next_body = 1;
