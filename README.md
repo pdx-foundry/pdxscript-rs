@@ -27,6 +27,20 @@ let document = tree.to_document("example.txt")?;
 # Ok::<(), pdxscript::SyntaxError>(())
 ```
 
+For a `.pdx` module, select `Mode::Augmented` to read registry markers.
+The colon must touch the key and trivia must separate it from the kind.
+Native words such as `event_target:probe` stay intact in both modes.
+Tape and document projection require a plain parse. Expand augmented syntax first.
+
+```rust
+use pdxscript::script::{Mode, parse_syntax};
+
+let tree = parse_syntax("tech_x: technology = { cost = 2000 }", Mode::Augmented);
+let entry = tree.root().entries().next().unwrap();
+let marker = entry.marker().unwrap();
+assert_eq!(marker.name().unwrap().text(), "technology");
+```
+
 The Rowan tree retains comments, whitespace, semicolons and a leading BOM. Input length must fit
 32-bit byte offsets. Check `diagnostics()` for repairs and their byte ranges. The parser keeps
 malformed items in error nodes and resumes at the next item. If a keyed block is still open
