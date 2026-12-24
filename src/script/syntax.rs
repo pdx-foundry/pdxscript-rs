@@ -1,4 +1,4 @@
-//! Lossless plain syntax. Ranges are half-open UTF-8 byte offsets.
+//! Lossless script syntax. Ranges are half-open UTF-8 byte offsets.
 use super::{Document, TapeDiagnostic, grammar, parser};
 use crate::SyntaxError;
 use rowan::{GreenNode, GreenNodeBuilder, Language};
@@ -10,6 +10,8 @@ use std::ops::Range;
 pub enum Mode {
     /// Native game and mod scripts.
     Plain,
+    /// Feature modules with registry markers.
+    Augmented,
 }
 
 macro_rules! kinds {
@@ -46,7 +48,11 @@ kinds!(
     RegionOpen,
     RegionEnd,
     RawText,
-    Unknown
+    Unknown,
+    RegistryMarker,
+    Colon,
+    Name,
+    MissingName
 );
 
 /// Rowan language for game script.
@@ -69,6 +75,7 @@ pub type SyntaxToken = rowan::SyntaxToken<Script>;
 /// An immutable tree and its diagnostics. The source backs borrowed tape projections.
 #[derive(Debug, Clone)]
 pub struct Parse<'a> {
+    pub(super) mode: Mode,
     pub(super) source: &'a str,
     green: GreenNode,
     pub(super) diagnostics: Vec<TapeDiagnostic>,
@@ -91,7 +98,7 @@ impl Parse<'_> {
     pub fn error(&self) -> Option<&SyntaxError> {
         self.failure.as_ref()
     }
-    /// Build the owned document without parsing again.
+    /// Build the owned document from a plain parse without parsing again.
     pub fn to_document(&self, file: &str) -> Result<Document, SyntaxError> {
         Ok(parser::build(&self.to_tape(file)?, file))
     }
@@ -104,7 +111,7 @@ pub(super) enum Event {
     Finish,
 }
 
-/// Parse native script, retaining the full input even on syntax failure.
+/// Parse script in the selected mode, retaining the full input even on syntax failure.
 ///
 /// # Panics
 /// The input must fit Rowan's 32-bit byte offsets.
@@ -116,9 +123,7 @@ pub fn parse_syntax(source: &str, mode: Mode) -> Parse<'_> {
     let mut builder = GreenNodeBuilder::new();
     builder.start_node(Script::kind_to_raw(Kind::Root));
     let mut offset = 0;
-    let result = match mode {
-        Mode::Plain => grammar::events(source),
-    };
+    let result = grammar::events(source, mode);
     let (diagnostics, failure) = match result {
         Ok(grammar::Output {
             events,
@@ -157,6 +162,7 @@ pub fn parse_syntax(source: &str, mode: Mode) -> Parse<'_> {
     };
     builder.finish_node();
     Parse {
+        mode,
         source,
         green: builder.finish(),
         diagnostics,
@@ -206,6 +212,17 @@ view!(Root);
 view!(Block);
 view!(Entry);
 view!(Key);
+view!(RegistryMarker);
+
+impl RegistryMarker {
+    /// Bare registry kind, absent when the marker lacks a name.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| t.kind() == Kind::Name)
+    }
+}
 view!(Scalar);
 view!(HeadedBlock);
 view!(Region);
@@ -247,6 +264,10 @@ impl Entry {
     /// Key without surrounding trivia.
     pub fn key(&self) -> Option<Key> {
         self.0.children().find_map(Key::cast)
+    }
+    /// Registry marker between the key and operator in augmented script.
+    pub fn marker(&self) -> Option<RegistryMarker> {
+        self.0.children().find_map(RegistryMarker::cast)
     }
     /// Written operator, absent for a repaired assignment.
     pub fn operator(&self) -> Option<OperatorToken> {

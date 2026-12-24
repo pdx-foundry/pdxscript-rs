@@ -1,8 +1,8 @@
-//! Iterative grammar and region rollback for plain syntax.
+//! Iterative grammar and region rollback for script syntax.
 use super::{
     Operator, Repair, TapeDiagnostic, is_param_name,
     representable::terminates,
-    syntax::{Event, Kind},
+    syntax::{Event, Kind, Mode},
 };
 use crate::{
     ErrorKind, MAX_NESTING_DEPTH, Span, SyntaxError,
@@ -16,9 +16,10 @@ pub(super) struct Output {
     pub failure: Option<SyntaxError>,
 }
 
-pub(super) fn events(source: &str) -> Result<Output, SyntaxError> {
+pub(super) fn events(source: &str, mode: Mode) -> Result<Output, SyntaxError> {
     let start = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let mut parser = Parser {
+        mode,
         source,
         failure: None,
         lexical_failure: false,
@@ -331,7 +332,14 @@ impl From<LexError> for Failure {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Marker {
+    Named(Lexeme),
+    MissingName,
+}
+
 struct Parser<'a> {
+    mode: Mode,
     source: &'a str,
     failure: Option<SyntaxError>,
     lexical_failure: bool,
@@ -410,31 +418,39 @@ impl<'a> Parser<'a> {
                 self.scalar(first);
                 continue;
             };
+            let (marker, second) = self.marker(first, second)?;
             match second.kind {
                 Lex::Op(_) => {
+                    let missing_value = |parser: &mut Self| {
+                        let tokens: &[_] = match marker {
+                            Some(Marker::Named(name)) => &[first, name, second],
+                            _ => &[first, second],
+                        };
+                        parser.bad_item(tokens, Repair::MissingValue, "Missing value")
+                    };
                     let Some(value) = self.next()? else {
-                        self.bad_item(&[first, second], Repair::MissingValue, "Missing value")?;
+                        missing_value(self)?;
                         continue;
                     };
                     let next_key = matches!(value.kind, Lex::Word | Lex::Quoted)
                         && matches!(self.level().following(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)));
                     if next_key || matches!(value.kind, Lex::Close | Lex::Region { .. }) {
-                        self.bad_item(&[first, second], Repair::MissingValue, "Missing value")?;
+                        missing_value(self)?;
                         carry = Some(value);
                         continue;
                     }
                     if matches!(value.kind, Lex::Invalid | Lex::Bracket | Lex::Op(_)) {
-                        self.bad_item(
-                            &[first, second, value],
-                            self.invalid_kind(value),
-                            "Expected a value",
-                        )?;
+                        let tokens: &[_] = match marker {
+                            Some(Marker::Named(name)) => &[first, name, second, value],
+                            _ => &[first, second, value],
+                        };
+                        self.bad_item(tokens, self.invalid_kind(value), "Expected a value")?;
                         continue;
                     }
                     if value.kind == Lex::Open {
                         self.mark_sibling(first);
                     }
-                    self.key(first, Some(second));
+                    self.key(first, marker, Some(second));
                     match value.kind {
                         Lex::Open => self.open(true, None, first, value)?,
                         Lex::Word => match self.next()? {
@@ -462,6 +478,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                Lex::Open if let Some(Marker::Named(name)) = marker => {
+                    self.mark_sibling(first);
+                    self.diagnostics.push(TapeDiagnostic {
+                        kind: Repair::OperatorLessEntry,
+                        span: name.start..name.end,
+                    });
+                    self.key(first, marker, None);
+                    self.open(true, None, first, second)?;
+                }
                 Lex::Open if self.same_line(first.start, second.start) => {
                     self.block(first, second)?;
                 }
@@ -470,6 +495,34 @@ impl<'a> Parser<'a> {
                     carry = Some(second);
                 }
             }
+        }
+    }
+
+    // Match only at an item boundary. A pending value always owns its whole word.
+    fn marker(&mut self, key: Lexeme, next: Lexeme) -> Result<(Option<Marker>, Lexeme), LexError> {
+        let spelling = &self.source[key.start..key.end];
+        if self.mode == Mode::Plain
+            || key.kind != Lex::Word
+            || key.end == next.start
+            || spelling == ":"
+            || !spelling.ends_with(':')
+            || spelling.ends_with("::")
+        {
+            return Ok((None, next));
+        }
+
+        match next.kind {
+            Lex::Op(Operator::Assign) => Ok((Some(Marker::MissingName), next)),
+            Lex::Word if !self.source[next.start..next.end].ends_with('!') => {
+                if let Some(after) = self.level().following()?
+                    && matches!(after.kind, Lex::Op(Operator::Assign) | Lex::Open)
+                {
+                    self.next()?;
+                    return Ok((Some(Marker::Named(next)), after));
+                }
+                Ok((None, next))
+            }
+            _ => Ok((None, next)),
         }
     }
 
@@ -497,7 +550,7 @@ impl<'a> Parser<'a> {
             kind: Repair::OperatorLessEntry,
             span: word.start..word.end,
         });
-        self.key(word, None);
+        self.key(word, None, None);
         self.open(true, None, word, open)
     }
 
@@ -624,15 +677,39 @@ impl<'a> Parser<'a> {
     fn leaf(&mut self, kind: Kind, token: Lexeme) {
         self.events.push(Event::Token(kind, token.start..token.end));
     }
-    fn key(&mut self, key: Lexeme, op: Option<Lexeme>) {
+    fn key(&mut self, mut key: Lexeme, marker: Option<Marker>, op: Option<Lexeme>) {
+        if marker.is_some() {
+            key.end -= 1;
+        }
         self.start(Kind::Entry, key.start);
         self.start(Kind::Key, key.start);
         self.scalar(key);
         self.events.push(Event::Finish);
+        let mut end = key.end;
+        if let Some(marker) = marker {
+            self.start(Kind::RegistryMarker, key.end);
+            let colon = key.end..key.end + 1;
+            self.events.push(Event::Token(Kind::Colon, colon.clone()));
+            match marker {
+                Marker::Named(name) => {
+                    self.leaf(Kind::Name, name);
+                    end = name.end;
+                }
+                Marker::MissingName => {
+                    self.start(Kind::MissingName, colon.end);
+                    self.events.push(Event::Finish);
+                    self.diagnostics.push(TapeDiagnostic {
+                        kind: Repair::MissingName,
+                        span: colon,
+                    });
+                }
+            }
+            self.events.push(Event::Finish);
+        }
         if let Some(op) = op {
             self.leaf(Kind::Operator, op);
         } else {
-            self.start(Kind::MissingOperator, key.end);
+            self.start(Kind::MissingOperator, end);
             self.events.push(Event::Finish);
         }
     }

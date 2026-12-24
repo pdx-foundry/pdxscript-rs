@@ -255,7 +255,8 @@ pub(super) fn build(tape: &Tape<'_>, file: &str) -> Document {
             let span = lines.span(diagnostic.span.start, diagnostic.span.end);
             let text = match diagnostic.kind {
                 Repair::StrayClosingBrace => "}".into(),
-                Repair::MissingValue
+                Repair::MissingName
+                | Repair::MissingValue
                 | Repair::UnexpectedToken
                 | Repair::UnterminatedString
                 | Repair::InvalidToken => unreachable!("invalid syntax cannot produce a tape"),

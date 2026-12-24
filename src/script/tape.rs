@@ -146,7 +146,7 @@ pub fn parse_tape<'a>(source: &'a str, file: &str) -> Result<Tape<'a>, SyntaxErr
 }
 
 impl<'a> Parse<'a> {
-    /// Project this tree to structural events borrowing the original source.
+    /// Project a plain tree to structural events borrowing the original source.
     pub fn to_tape(&self, file: &str) -> Result<Tape<'a>, SyntaxError> {
         use super::syntax::Entry;
         use TokenKind::*;
@@ -155,6 +155,13 @@ impl<'a> Parse<'a> {
                 file: file.into(),
                 ..error.clone()
             });
+        }
+        if self.mode == Mode::Augmented {
+            return Err(crate::source::error(
+                file,
+                super::grammar::line_span(self.source, 0..0),
+                "Expand augmented script before projecting to a plain tape",
+            ));
         }
         let mut tokens: Vec<Token> = Vec::new();
         let mut stack = Vec::new();
