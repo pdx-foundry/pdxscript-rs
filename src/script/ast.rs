@@ -180,11 +180,11 @@ pub enum Repair {
     OperatorLessEntry,
     /// Closed an unmatched block before an aligned sibling.
     MissingClosingBrace,
-    /// A registry marker lacks its kind name.
+    /// A registry marker or scope cast lacks its name.
     MissingName,
-    /// An assignment has no value.
+    /// An assignment has no value or a function has no body.
     MissingValue,
-    /// A token cannot start an item.
+    /// A token cannot start an item or complete a signature.
     UnexpectedToken,
     /// A quoted string has no closing quote.
     UnterminatedString,

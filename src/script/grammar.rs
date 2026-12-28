@@ -1,4 +1,6 @@
 //! Iterative grammar and region rollback for script syntax.
+mod augmented;
+
 use super::{
     Operator, Repair, TapeDiagnostic, is_param_name,
     representable::terminates,
@@ -102,7 +104,7 @@ impl<'a> Lexer<'a> {
         Self { text, pos, line }
     }
     #[inline(always)]
-    pub fn next(&mut self) -> Result<Option<Lexeme>, LexError> {
+    fn skip_trivia(&mut self) -> Option<u8> {
         let bytes = self.text.as_bytes();
         let mut pos = self.pos;
         let mut line = self.line;
@@ -110,7 +112,7 @@ impl<'a> Lexer<'a> {
             let Some(&byte) = bytes.get(pos) else {
                 self.pos = pos;
                 self.line = line;
-                return Ok(None);
+                return None;
             };
             if CLASS[byte as usize] & SPACE != 0 {
                 line += usize::from(byte == b'\n');
@@ -124,7 +126,19 @@ impl<'a> Lexer<'a> {
                 break byte;
             }
         };
-        let start = pos;
+        self.pos = pos;
+        self.line = line;
+        Some(first)
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self) -> Result<Option<Lexeme>, LexError> {
+        let Some(first) = self.skip_trivia() else {
+            return Ok(None);
+        };
+        let bytes = self.text.as_bytes();
+        let start = self.pos;
+        let line = self.line;
         let fail = |message| LexError {
             at: start,
             end: start + 1,
@@ -414,10 +428,16 @@ impl<'a> Parser<'a> {
                 self.item(first)?;
                 continue;
             }
+            if self.mode == Mode::Augmented && self.depth() == 0 && self.function(first)? {
+                continue;
+            }
             let Some(second) = self.next()? else {
                 self.scalar(first);
                 continue;
             };
+            if self.mode == Mode::Augmented && self.scope_cast(first, second)? {
+                continue;
+            }
             let (marker, second) = self.marker(first, second)?;
             match second.kind {
                 Lex::Op(_) => {
@@ -677,14 +697,17 @@ impl<'a> Parser<'a> {
     fn leaf(&mut self, kind: Kind, token: Lexeme) {
         self.events.push(Event::Token(kind, token.start..token.end));
     }
-    fn key(&mut self, mut key: Lexeme, marker: Option<Marker>, op: Option<Lexeme>) {
-        if marker.is_some() {
-            key.end -= 1;
-        }
+    fn start_entry(&mut self, key: Lexeme) {
         self.start(Kind::Entry, key.start);
         self.start(Kind::Key, key.start);
         self.scalar(key);
         self.events.push(Event::Finish);
+    }
+    fn key(&mut self, mut key: Lexeme, marker: Option<Marker>, op: Option<Lexeme>) {
+        if marker.is_some() {
+            key.end -= 1;
+        }
+        self.start_entry(key);
         let mut end = key.end;
         if let Some(marker) = marker {
             self.start(Kind::RegistryMarker, key.end);
