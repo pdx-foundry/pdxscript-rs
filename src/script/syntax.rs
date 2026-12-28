@@ -10,7 +10,7 @@ use std::ops::Range;
 pub enum Mode {
     /// Native game and mod scripts.
     Plain,
-    /// Feature modules with registry markers.
+    /// Feature modules with registry markers, scope casts and scripted functions.
     Augmented,
 }
 
@@ -52,7 +52,28 @@ kinds!(
     RegistryMarker,
     Colon,
     Name,
-    MissingName
+    MissingName,
+    ScopeCast,
+    As,
+    Function,
+    ScriptedTrigger,
+    ScriptedEffect,
+    ScopeList,
+    ScopeSlot,
+    ScopeUnion,
+    ParameterList,
+    Parameter,
+    Type,
+    TypeArguments,
+    LAngle,
+    RAngle,
+    LParen,
+    RParen,
+    Pipe,
+    Comma,
+    Question,
+    MissingRParen,
+    MissingBody
 );
 
 /// Rowan language for game script.
@@ -214,15 +235,113 @@ view!(Entry);
 view!(Key);
 view!(RegistryMarker);
 
+view!(ScopeCast);
+view!(Function);
+view!(ScopeSlot);
+view!(Parameter);
+view!(Type);
+
+fn token(node: &SyntaxNode, kind: Kind) -> Option<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == kind)
+}
+
 impl RegistryMarker {
     /// Bare registry kind, absent when the marker lacks a name.
     pub fn name(&self) -> Option<SyntaxToken> {
-        self.0
-            .children_with_tokens()
-            .filter_map(|e| e.into_token())
-            .find(|t| t.kind() == Kind::Name)
+        token(&self.0, Kind::Name)
     }
 }
+
+impl ScopeCast {
+    /// Scope following `as`, absent when repaired.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        token(&self.0, Kind::Name)
+    }
+}
+
+impl Root {
+    /// Top-level scripted trigger and effect declarations in source order.
+    pub fn functions(&self) -> impl Iterator<Item = Function> {
+        self.items().filter_map(Function::cast)
+    }
+}
+
+impl Function {
+    /// The `scripted_trigger` or `scripted_effect` keyword.
+    pub fn keyword(&self) -> Option<SyntaxToken> {
+        self.0.first_token()
+    }
+
+    /// Declared function name.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        token(&self.0, Kind::Name)
+    }
+
+    /// Written scope requirements, including the optional unnamed first slot.
+    pub fn scopes(&self) -> impl Iterator<Item = ScopeSlot> {
+        self.0
+            .children()
+            .filter(|n| n.kind() == Kind::ScopeList)
+            .flat_map(|n| n.children())
+            .filter_map(ScopeSlot::cast)
+    }
+
+    /// Parameters in declaration order.
+    pub fn parameters(&self) -> impl Iterator<Item = Parameter> {
+        self.0
+            .children()
+            .filter(|n| n.kind() == Kind::ParameterList)
+            .flat_map(|n| n.children())
+            .filter_map(Parameter::cast)
+    }
+
+    /// Ordinary script block, absent for a declaration without a body.
+    pub fn body(&self) -> Option<Block> {
+        self.0.children().find_map(Block::cast)
+    }
+}
+
+impl ScopeSlot {
+    /// Slot name, absent for the implicit `THIS` slot.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        token(&self.0, Kind::Name)
+    }
+
+    /// Scope types separated by pipes, in source order.
+    pub fn types(&self) -> impl Iterator<Item = SyntaxToken> {
+        self.0
+            .children()
+            .filter(|n| n.kind() == Kind::ScopeUnion)
+            .flat_map(|n| n.children_with_tokens())
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == Kind::Name)
+    }
+}
+
+impl Parameter {
+    /// Written parameter name.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        token(&self.0, Kind::Name)
+    }
+
+    /// Whether the author wrote `?` after the name.
+    pub fn has_question_mark(&self) -> bool {
+        token(&self.0, Kind::Question).is_some()
+    }
+
+    /// Explicit type annotation, if present.
+    pub fn ty(&self) -> Option<Type> {
+        self.0.children().find_map(Type::cast)
+    }
+
+    /// Written default, preserving its spelling and quotes.
+    pub fn default_value(&self) -> Option<Value> {
+        self.0.children().find_map(Value::cast)
+    }
+}
+
 view!(Scalar);
 view!(HeadedBlock);
 view!(Region);
@@ -269,6 +388,10 @@ impl Entry {
     pub fn marker(&self) -> Option<RegistryMarker> {
         self.0.children().find_map(RegistryMarker::cast)
     }
+    /// Scope assertion between the key and operator in augmented script.
+    pub fn scope_cast(&self) -> Option<ScopeCast> {
+        self.0.children().find_map(ScopeCast::cast)
+    }
     /// Written operator, absent for a repaired assignment.
     pub fn operator(&self) -> Option<OperatorToken> {
         self.0
@@ -279,14 +402,7 @@ impl Entry {
     }
     /// Direct value of this entry.
     pub fn value(&self) -> Option<Value> {
-        self.0.children().find_map(|node| {
-            Some(match node.kind() {
-                Kind::Scalar => Value::Scalar(Scalar(node)),
-                Kind::Block => Value::Block(Block(node)),
-                Kind::HeadedBlock => Value::HeadedBlock(HeadedBlock(node)),
-                _ => return None,
-            })
-        })
+        self.0.children().find_map(Value::cast)
     }
 }
 /// Native entry value.
@@ -300,6 +416,15 @@ pub enum Value {
     HeadedBlock(HeadedBlock),
 }
 impl Value {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        Some(match node.kind() {
+            Kind::Scalar => Value::Scalar(Scalar(node)),
+            Kind::Block => Value::Block(Block(node)),
+            Kind::HeadedBlock => Value::HeadedBlock(HeadedBlock(node)),
+            _ => return None,
+        })
+    }
+
     /// Original node and byte range.
     pub fn syntax(&self) -> &SyntaxNode {
         match self {

@@ -27,8 +27,14 @@ let document = tree.to_document("example.txt")?;
 # Ok::<(), pdxscript::SyntaxError>(())
 ```
 
-For a `.pdx` module, select `Mode::Augmented` to read registry markers.
-The colon must touch the key and trivia must separate it from the kind.
+For a `.pdx` module, select `Mode::Augmented` to read registry markers, scope casts
+and top-level scripted functions. A cast such as `from as country = {}` puts a
+`ScopeCast` between the key and operator. Read it with `entry.scope_cast()`.
+Use `root.functions()` for scripted trigger and effect declarations. Each function
+exposes its keyword, name, scope slots, parameters and ordinary script block.
+
+For a registry marker such as `tech_x: technology = {}`,
+the colon must touch the key and trivia must separate it from the kind.
 Native words such as `event_target:probe` stay intact in both modes.
 Tape and document projection require a plain parse. Expand augmented syntax first.
 
