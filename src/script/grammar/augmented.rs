@@ -6,31 +6,8 @@ use super::{
 
 impl Parser<'_> {
     pub(super) fn scope_cast(&mut self, key: Lexeme, keyword: Lexeme) -> Result<bool, Failure> {
-        if key.kind != Lex::Word
-            || &self.source[keyword.start..keyword.end] != "as"
-            || self.source[key.start..key.end].ends_with(':')
-        {
-            return Ok(false);
-        }
-
-        // Probe on a copy so that a native sequence like `from as country = yes`
-        // leaves both the lexer and any replayed tokens untouched.
         let mut probe = Lexer::new(self.level().lexer.text, keyword.end, keyword.line);
-        let mut next = || probe.next().ok().flatten();
-        let Some(first) = next() else {
-            return Ok(false);
-        };
-        let (name, operator) = if first.kind == Lex::Word
-            && self.source[first.start..first.end].chars().all(name_char)
-        {
-            (Some(first), next())
-        } else {
-            (None, Some(first))
-        };
-        let Some(op) = operator.filter(|t| t.kind == Lex::Op(Operator::Assign)) else {
-            return Ok(false);
-        };
-        let Some(open) = next().filter(|t| t.kind == Lex::Open) else {
+        let Some((name, op, open)) = cast_head(key, keyword, &mut probe) else {
             return Ok(false);
         };
 
@@ -63,17 +40,29 @@ impl Parser<'_> {
             _ => return Ok(false),
         };
 
+        // A native key can contain a whole parenthesized word and a suffix.
+        let cursor = Lexer::new(self.source, keyword.end, keyword.line);
+        let mut probe = cursor;
+        if let Ok(Some(key)) = probe.next()
+            && key.kind == Lex::Word
+            && self.source[key.start..key.end].contains(')')
+            && matches!(probe.next(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)))
+        {
+            return Ok(false);
+        }
+
         let checkpoint = self.events.len();
         self.start(Kind::Function, keyword.start);
         self.leaf(kind, keyword);
         let mut signature = Signature {
-            cursor: Lexer::new(self.source, keyword.end, keyword.line),
+            cursor,
+            recovery: None,
             events: &mut self.events,
         };
         // A name and a comparison alone can still be native script.
         if signature.name().is_none()
-            || (signature.at(b'<') && signature.scopes(Kind::ScopeList).is_none())
-            || !signature.at(b'(')
+            || (signature.skip_to(b'<') && signature.scopes(Kind::ScopeList).is_none())
+            || !signature.skip_to(b'(')
         {
             self.events.truncate(checkpoint);
             return Ok(false);
@@ -124,6 +113,33 @@ fn signature_end(events: &[Event]) -> usize {
         .expect("function keyword")
 }
 
+// Look ahead without committing a native sequence such as `from as country = yes`.
+fn cast_head(
+    key: Lexeme,
+    keyword: Lexeme,
+    probe: &mut Lexer<'_>,
+) -> Option<(Option<Lexeme>, Lexeme, Lexeme)> {
+    let text = probe.text;
+    if key.kind != Lex::Word
+        || &text[keyword.start..keyword.end] != "as"
+        || text[key.start..key.end].ends_with(':')
+    {
+        return None;
+    }
+    let first = probe.next().ok()??;
+    let (name, op) =
+        if first.kind == Lex::Word && text[first.start..first.end].chars().all(name_char) {
+            (Some(first), probe.next().ok()??)
+        } else {
+            (None, first)
+        };
+    if op.kind != Lex::Op(Operator::Assign) {
+        return None;
+    }
+    let open = probe.next().ok()??;
+    (open.kind == Lex::Open).then_some((name, op, open))
+}
+
 fn starts_entry(mut probe: Lexer<'_>) -> bool {
     let Ok(Some(key)) = probe.next() else {
         return false;
@@ -135,6 +151,9 @@ fn starts_entry(mut probe: Lexer<'_>) -> bool {
         return false;
     };
     if matches!(next.kind, Lex::Op(_)) {
+        return true;
+    }
+    if cast_head(key, next, &mut probe).is_some() {
         return true;
     }
     let spelling = &probe.text[key.start..key.end];
@@ -152,15 +171,36 @@ fn name_char(ch: char) -> bool {
 struct Signature<'a, 'e> {
     cursor: Lexer<'a>,
     events: &'e mut Vec<Event>,
+    recovery: Option<Resume<'a>>,
+}
+
+struct Resume<'a> {
+    cursor: Lexer<'a>,
+    checkpoint: usize,
+    in_parameter: bool,
 }
 
 impl Signature<'_, '_> {
-    fn at(&mut self, byte: u8) -> bool {
+    // A new line can start either a parameter or the next item. Remember
+    // the first plausible item until a closing parenthesis settles it.
+    fn remember_entry(&mut self, in_parameter: bool) {
+        let line = self.cursor.line;
+        self.cursor.skip_trivia();
+        if self.recovery.is_none() && self.cursor.line > line && starts_entry(self.cursor) {
+            self.recovery = Some(Resume {
+                cursor: self.cursor,
+                checkpoint: self.events.len(),
+                in_parameter,
+            });
+        }
+    }
+
+    fn skip_to(&mut self, byte: u8) -> bool {
         self.cursor.skip_trivia() == Some(byte)
     }
 
     fn take(&mut self, byte: u8, kind: Kind) -> bool {
-        if !self.at(byte) {
+        if !self.skip_to(byte) {
             return false;
         }
         let start = self.cursor.pos;
@@ -234,20 +274,30 @@ impl Signature<'_, '_> {
     fn parameters(&mut self) -> Option<()> {
         self.node(Kind::ParameterList, |s| {
             s.take(b'(', Kind::LParen);
-            while !s.at(b')') {
+            loop {
+                s.remember_entry(false);
+                if s.skip_to(b')') {
+                    break;
+                }
                 let before = s.cursor;
                 let checkpoint = s.events.len();
                 let valid = s.node(Kind::Parameter, Self::parameter).is_some();
                 if valid && s.take(b',', Kind::Comma) {
                     continue;
                 }
-                if valid && s.at(b')') {
+                if valid && s.skip_to(b')') {
                     break;
                 }
 
                 // An entry after an unclosed list can look like a parameter
                 // with a default. Give it back when there is no delimiter.
-                if starts_entry(before) {
+                if let Some(resume) = s.recovery.take() {
+                    s.cursor = resume.cursor;
+                    s.events.truncate(resume.checkpoint);
+                    if resume.in_parameter {
+                        s.events.push(Event::Finish);
+                    }
+                } else if !s.skip_to(b'{') && !starts_entry(s.cursor) && starts_entry(before) {
                     s.cursor = before;
                     s.events.truncate(checkpoint);
                 }
@@ -265,17 +315,53 @@ impl Signature<'_, '_> {
         self.name()?;
         self.take(b'?', Kind::Question);
         if self.take(b':', Kind::Colon) {
+            self.remember_entry(true);
             self.node(Kind::Type, |s| {
                 s.name()?;
-                if s.at(b'<') {
+                if s.skip_to(b'<') {
                     s.scopes(Kind::TypeArguments)?;
                 }
                 Some(())
             })?;
         }
         if self.take(b'=', Kind::Operator) {
-            self.node(Kind::Scalar, Self::default_value)?;
+            self.remember_entry(true);
+            if self.skip_to(b'{') {
+                self.block_default()?;
+            } else {
+                self.node(Kind::Scalar, Self::default_value)?;
+            }
         }
+        Some(())
+    }
+
+    // Bound the ordinary parser to this block. Its opening brace keeps
+    // top-level declarations out, including further function signatures.
+    fn block_default(&mut self) -> Option<()> {
+        let mut end = self.cursor;
+        let mut depth = 0;
+        loop {
+            match end.next().ok()??.kind {
+                Lex::Open => depth += 1,
+                Lex::Close => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        let mut next = end;
+        if !matches!(next.skip_trivia(), Some(b',' | b')')) {
+            return None;
+        }
+        let mut block = self.cursor;
+        block.text = &block.text[..end.pos];
+        let result = super::parse_level(block, super::Mode::Augmented).ok()?;
+        if !result.diagnostics.is_empty() || result.failure.is_some() {
+            return None;
+        }
+        self.events.extend(result.events);
+        self.cursor = end;
         Some(())
     }
 

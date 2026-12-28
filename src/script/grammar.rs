@@ -20,14 +20,19 @@ pub(super) struct Output {
 
 pub(super) fn events(source: &str, mode: Mode) -> Result<Output, SyntaxError> {
     let start = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    parse_level(Lexer::new(source, start, 1), mode)
+}
+
+fn parse_level(lexer: Lexer<'_>, mode: Mode) -> Result<Output, SyntaxError> {
+    let source = lexer.text;
     let mut parser = Parser {
         mode,
         source,
         failure: None,
         lexical_failure: false,
-        events: Vec::with_capacity(source.len() / 6),
+        events: Vec::with_capacity((source.len() - lexer.pos) / 6),
         diagnostics: Vec::new(),
-        levels: vec![Level::new(Lexer::new(source, start, 1), None)],
+        levels: vec![Level::new(lexer, None)],
         containers: Vec::new(),
     };
     parser.run()?;
@@ -854,7 +859,7 @@ impl<'a> Parser<'a> {
         let verbatim = self.containers.len() > base
             || self.diagnostics[region.diagnostics..]
                 .iter()
-                .any(|d| d.kind != Repair::OperatorLessEntry);
+                .any(|d| !matches!(d.kind, Repair::OperatorLessEntry | Repair::MissingName));
         if verbatim {
             self.fall_back(region);
         } else {

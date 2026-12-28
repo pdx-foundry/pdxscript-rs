@@ -337,8 +337,8 @@ impl Parameter {
     }
 
     /// Written default, preserving its spelling and quotes.
-    pub fn default_value(&self) -> Option<Scalar> {
-        self.0.children().find_map(Scalar::cast)
+    pub fn default_value(&self) -> Option<Value> {
+        self.0.children().find_map(Value::cast)
     }
 }
 
@@ -402,14 +402,7 @@ impl Entry {
     }
     /// Direct value of this entry.
     pub fn value(&self) -> Option<Value> {
-        self.0.children().find_map(|node| {
-            Some(match node.kind() {
-                Kind::Scalar => Value::Scalar(Scalar(node)),
-                Kind::Block => Value::Block(Block(node)),
-                Kind::HeadedBlock => Value::HeadedBlock(HeadedBlock(node)),
-                _ => return None,
-            })
-        })
+        self.0.children().find_map(Value::cast)
     }
 }
 /// Native entry value.
@@ -423,6 +416,15 @@ pub enum Value {
     HeadedBlock(HeadedBlock),
 }
 impl Value {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        Some(match node.kind() {
+            Kind::Scalar => Value::Scalar(Scalar(node)),
+            Kind::Block => Value::Block(Block(node)),
+            Kind::HeadedBlock => Value::HeadedBlock(HeadedBlock(node)),
+            _ => return None,
+        })
+    }
+
     /// Original node and byte range.
     pub fn syntax(&self) -> &SyntaxNode {
         match self {

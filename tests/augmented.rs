@@ -253,6 +253,8 @@ fn native_items_keep_their_plain_trees() {
         "list = { scripted_trigger check<country>() {} }",
         "scripted_effect count < 3",
         "scripted_trigger check() = yes",
+        "scripted_trigger check()_v2 = yes",
+        "scripted_trigger check(foo-bar) = yes",
     ] {
         let plain = parse_syntax(source, Mode::Plain);
         let module = parse_syntax(source, Mode::Augmented);
@@ -316,4 +318,66 @@ fn open_list_does_not_swallow_a_registry_entry() {
     let next = tree.root().entries().next().unwrap();
     assert_eq!(next.key().unwrap().syntax().text(), "next");
     assert_eq!(next.marker().unwrap().name().unwrap().text(), "technology");
+}
+
+#[test]
+fn unclosed_lists_preserve_following_items_and_the_body() {
+    for (prefix, rest) in [
+        ("", "from as country = {}"),
+        ("", "next = yes,\nafter = no"),
+        ("A:", "next = yes"),
+        ("A =", "next = yes"),
+        ("A: float = 1", "next = yes"),
+        ("A, ", "next = {}"),
+    ] {
+        let source = format!("scripted_trigger check({prefix}\n{rest}");
+        let tree = parse_syntax(&source, Mode::Augmented);
+        assert_eq!(tree.syntax().text().to_string(), source);
+        assert_eq!(tree.diagnostics().len(), 1, "{source}");
+        assert!(tree.error().is_none());
+        let expected = parse_syntax(rest, Mode::Augmented);
+        let entries = |root: pdxscript::script::syntax::Root| {
+            root.entries()
+                .map(|e| e.syntax().text().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entries(tree.root()), entries(expected.root()), "{source}");
+    }
+    let tree = parse_syntax(
+        "scripted_effect grant(ENERGY = 100 { energy = 1 }",
+        Mode::Augmented,
+    );
+    assert_eq!(tree.diagnostics().len(), 1);
+    let function = tree.root().functions().next().unwrap();
+    assert_eq!(function.parameters().count(), 1);
+    assert!(function.body().is_some());
+}
+
+#[test]
+fn missing_cast_name_does_not_hide_a_balanced_region() {
+    let source = "[[FLAG] from as = {} next = yes ]";
+    let tree = parse_syntax(source, Mode::Augmented);
+    assert_eq!(tree.syntax().text().to_string(), source);
+    assert_eq!(tree.diagnostics().len(), 1);
+    assert_eq!(tree.diagnostics()[0].kind, Repair::MissingName);
+    let region = tree.root().items().next().unwrap();
+    assert_eq!(region.kind(), Kind::Region);
+    assert_eq!(region.children().last().unwrap().text(), "next = yes");
+}
+
+#[test]
+fn block_default_is_separate_from_the_body() {
+    let source =
+        "scripted_effect f(A: effect<planet> = { owner = { flag = yes } }, B?) { foo = no }";
+    let tree = parse_syntax(source, Mode::Augmented);
+    assert_eq!(tree.syntax().text().to_string(), source);
+    assert!(tree.diagnostics().is_empty());
+    let function = tree.root().functions().next().unwrap();
+    assert_eq!(function.parameters().count(), 2);
+    let param = function.parameters().next().unwrap();
+    assert_eq!(
+        param.default_value().unwrap().syntax().text(),
+        "{ owner = { flag = yes } }"
+    );
+    assert_eq!(function.body().unwrap().syntax().text(), "{ foo = no }");
 }
