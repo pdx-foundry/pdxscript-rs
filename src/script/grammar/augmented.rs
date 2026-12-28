@@ -34,40 +34,10 @@ impl Parser<'_> {
     }
 
     pub(super) fn function(&mut self, keyword: Lexeme) -> Result<bool, Failure> {
-        let kind = match &self.source[keyword.start..keyword.end] {
-            "scripted_trigger" => Kind::ScriptedTrigger,
-            "scripted_effect" => Kind::ScriptedEffect,
-            _ => return Ok(false),
-        };
-
-        // A native key can contain a whole parenthesized word and a suffix.
-        let cursor = Lexer::new(self.source, keyword.end, keyword.line);
-        let mut probe = cursor;
-        if let Ok(Some(key)) = probe.next()
-            && key.kind == Lex::Word
-            && self.source[key.start..key.end].contains(')')
-            && matches!(probe.next(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)))
-        {
-            return Ok(false);
-        }
-
         let checkpoint = self.events.len();
-        self.start(Kind::Function, keyword.start);
-        self.leaf(kind, keyword);
-        let mut signature = Signature {
-            cursor,
-            recovery: None,
-            events: &mut self.events,
-        };
-        // A name and a comparison alone can still be native script.
-        if signature.name().is_none()
-            || (signature.skip_to(b'<') && signature.scopes(Kind::ScopeList).is_none())
-            || !signature.skip_to(b'(')
-        {
-            self.events.truncate(checkpoint);
+        let Some(mut signature) = Signature::begin(self.source, keyword, &mut self.events) else {
             return Ok(false);
-        }
-
+        };
         let paren = signature.cursor.pos;
         let complete = signature.parameters().is_some();
         let mut cursor = signature.cursor;
@@ -140,12 +110,15 @@ fn cast_head(
     (open.kind == Lex::Open).then_some((name, op, open))
 }
 
-fn starts_entry(mut probe: Lexer<'_>) -> bool {
+fn starts_item(mut probe: Lexer<'_>) -> bool {
     let Ok(Some(key)) = probe.next() else {
         return false;
     };
     if !matches!(key.kind, Lex::Word | Lex::Quoted) {
         return false;
+    }
+    if Signature::begin(probe.text, key, &mut Vec::new()).is_some() {
+        return true;
     }
     let Ok(Some(next)) = probe.next() else {
         return false;
@@ -180,13 +153,53 @@ struct Resume<'a> {
     in_parameter: bool,
 }
 
-impl Signature<'_, '_> {
+impl<'a, 'e> Signature<'a, 'e> {
+    // Stop at the opening parenthesis so recovery can recognize a sibling
+    // declaration without descending into its parameter list.
+    fn begin(source: &'a str, keyword: Lexeme, events: &'e mut Vec<Event>) -> Option<Self> {
+        let kind = match &source[keyword.start..keyword.end] {
+            "scripted_trigger" => Kind::ScriptedTrigger,
+            "scripted_effect" => Kind::ScriptedEffect,
+            _ => return None,
+        };
+
+        // A native key can contain a whole parenthesized word and a suffix.
+        let cursor = Lexer::new(source, keyword.end, keyword.line);
+        let mut probe = cursor;
+        if let Ok(Some(key)) = probe.next()
+            && key.kind == Lex::Word
+            && source[key.start..key.end].contains(')')
+            && matches!(probe.next(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)))
+        {
+            return None;
+        }
+
+        let checkpoint = events.len();
+        events.push(Event::Start(Kind::Function, keyword.start));
+        events.push(Event::Token(kind, keyword.start..keyword.end));
+        let mut signature = Signature {
+            cursor,
+            recovery: None,
+            events,
+        };
+        // A name and a comparison alone can still be native script.
+        if signature.name().is_none()
+            || (signature.skip_to(b'<') && signature.scopes(Kind::ScopeList).is_none())
+            || !signature.skip_to(b'(')
+        {
+            signature.events.truncate(checkpoint);
+            return None;
+        }
+
+        Some(signature)
+    }
+
     // A new line can start either a parameter or the next item. Remember
     // the first plausible item until a closing parenthesis settles it.
-    fn remember_entry(&mut self, in_parameter: bool) {
+    fn remember_item(&mut self, in_parameter: bool) {
         let line = self.cursor.line;
         self.cursor.skip_trivia();
-        if self.recovery.is_none() && self.cursor.line > line && starts_entry(self.cursor) {
+        if self.recovery.is_none() && self.cursor.line > line && starts_item(self.cursor) {
             self.recovery = Some(Resume {
                 cursor: self.cursor,
                 checkpoint: self.events.len(),
@@ -275,7 +288,7 @@ impl Signature<'_, '_> {
         self.node(Kind::ParameterList, |s| {
             s.take(b'(', Kind::LParen);
             loop {
-                s.remember_entry(false);
+                s.remember_item(false);
                 if s.skip_to(b')') {
                     break;
                 }
@@ -297,7 +310,7 @@ impl Signature<'_, '_> {
                     if resume.in_parameter {
                         s.events.push(Event::Finish);
                     }
-                } else if !s.skip_to(b'{') && !starts_entry(s.cursor) && starts_entry(before) {
+                } else if !s.skip_to(b'{') && !starts_item(s.cursor) && starts_item(before) {
                     s.cursor = before;
                     s.events.truncate(checkpoint);
                 }
@@ -315,7 +328,7 @@ impl Signature<'_, '_> {
         self.name()?;
         self.take(b'?', Kind::Question);
         if self.take(b':', Kind::Colon) {
-            self.remember_entry(true);
+            self.remember_item(true);
             self.node(Kind::Type, |s| {
                 s.name()?;
                 if s.skip_to(b'<') {
@@ -325,7 +338,7 @@ impl Signature<'_, '_> {
             })?;
         }
         if self.take(b'=', Kind::Operator) {
-            self.remember_entry(true);
+            self.remember_item(true);
             if self.skip_to(b'{') {
                 self.block_default()?;
             } else {

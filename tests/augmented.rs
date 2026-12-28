@@ -381,3 +381,24 @@ fn block_default_is_separate_from_the_body() {
     );
     assert_eq!(function.body().unwrap().syntax().text(), "{ foo = no }");
 }
+
+#[test]
+fn unclosed_list_preserves_the_next_scripted_function() {
+    for (prefix, declaration) in [
+        ("", "scripted_trigger intact() {}"),
+        (
+            "A, ",
+            "scripted_effect intact<country>(B: float) { value = $B$ }",
+        ),
+        ("A:", "scripted_trigger intact # comment\n(root: bool) {}"),
+    ] {
+        let source = format!("scripted_effect broken({prefix}\n{declaration}");
+        let tree = parse_syntax(&source, Mode::Augmented);
+        assert_eq!(tree.syntax().text().to_string(), source);
+        let functions: Vec<_> = tree.root().functions().collect();
+        assert_eq!(functions.len(), 2, "{:#?}", tree.syntax());
+        assert_eq!(functions[1].syntax().text(), declaration);
+        assert_eq!(tree.diagnostics().len(), 1);
+        assert!(tree.error().is_none());
+    }
+}
