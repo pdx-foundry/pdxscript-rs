@@ -4,6 +4,7 @@ use super::super::{
     TapeDiagnostic,
 };
 use super::{Cursor, name_char, signature_end};
+use std::ops::Range;
 
 enum Tail {
     Complete,
@@ -60,10 +61,16 @@ impl<'a> Parser<'a> {
             let result = head.header(kind, module);
             let lexer = head.cursor;
             self.resume(lexer);
-            self.finish_head(first, result)?;
+            self.finish_head(first.start..first.end, result)?;
             return Ok(true);
         }
         self.events.truncate(checkpoint);
+        if (self.source[first.start..first.end].ends_with(')')
+            || self.source[first.start..].starts_with('$'))
+            && matches!(self.level().following(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)))
+        {
+            return Ok(false);
+        }
         Ok(self.build_value(first))
     }
 
@@ -87,7 +94,7 @@ impl<'a> Parser<'a> {
         true
     }
 
-    fn finish_head(&mut self, first: Lexeme, result: Option<Tail>) -> Result<(), Failure> {
+    fn finish_head(&mut self, first: Range<usize>, result: Option<Tail>) -> Result<(), Failure> {
         if let Some(Tail::Body(body)) = result {
             let mut lexer = self.level().lexer;
             if lexer.skip_trivia() == Some(b'{') {
@@ -112,10 +119,10 @@ impl<'a> Parser<'a> {
     pub(in super::super) fn after_body(
         &mut self,
         body: Body,
-        close: Lexeme,
+        anchor: Range<usize>,
     ) -> Result<(), Failure> {
         if body == Body::Collection {
-            return self.finish_head(close, Some(Tail::Body(Body::Build)));
+            return self.finish_head(anchor, Some(Tail::Body(Body::Build)));
         }
         let mut probe = self.level().lexer;
         let branch = probe.next().ok().flatten().and_then(|first| {
@@ -140,7 +147,7 @@ impl<'a> Parser<'a> {
         let mut lexer = branch.cursor;
         let complete = valid && lexer.skip_trivia() == Some(b'{');
         self.resume(lexer);
-        self.finish_head(first, complete.then_some(Tail::Body(next)))?;
+        self.finish_head(first.start..first.end, complete.then_some(Tail::Body(next)))?;
         if !complete {
             self.events.push(Event::Finish);
         }
@@ -253,9 +260,11 @@ impl Cursor<'_, '_> {
             self.cursor = before;
             self.events.truncate(checkpoint);
         }
+        let mut qualified = false;
         self.node(Kind::Path, |s| {
             s.name()?;
             while s.eat("::", Kind::PathSeparator) {
+                qualified = true;
                 s.name()?;
             }
             Some(())
@@ -270,7 +279,7 @@ impl Cursor<'_, '_> {
             "continue" => Some((Kind::Continue, Kind::ControlKeyword)),
             _ => None,
         };
-        let kind = if let Some((kind, keyword)) = control.filter(|_| !labeled) {
+        let kind = if let Some((kind, keyword)) = control.filter(|_| !labeled && !qualified) {
             self.cursor = before;
             self.events.truncate(checkpoint);
             self.word(keyword)?;
@@ -296,7 +305,7 @@ impl Cursor<'_, '_> {
                 if self.skip_to(b'{') {
                     return Some(Tail::Body(Body::Arguments));
                 }
-                self.value()?;
+                self.value(Self::call_scalar)?;
                 Some(Tail::Complete)
             }
             Kind::Loop => self.loop_head().map(Tail::Body),
@@ -318,7 +327,7 @@ impl Cursor<'_, '_> {
                     if s.skip_to(b'{') {
                         s.block_default()?;
                     } else {
-                        s.value()?;
+                        s.value(Self::default_value)?;
                     }
                 }
                 Some(())
@@ -330,17 +339,31 @@ impl Cursor<'_, '_> {
         self.take(b')', Kind::RParen).then_some(())
     }
 
-    fn value(&mut self) -> Option<()> {
+    fn call_scalar(&mut self) -> Option<()> {
+        let mut probe = self.cursor;
+        let token = probe.next().ok()??;
+        let kind = match token.kind {
+            Lex::Word => Kind::Word,
+            Lex::Quoted => Kind::Quoted,
+            Lex::Math => Kind::NativeMath,
+            _ => return None,
+        };
+        self.cursor = probe;
+        self.events.push(Event::Token(kind, token.start..token.end));
+        Some(())
+    }
+
+    fn value(&mut self, scalar: fn(&mut Self) -> Option<()>) -> Option<()> {
         if self.skip_to(b'(') {
             return self.group();
         }
         if self.skip_to(b'$') && !self.native_parameter() {
             return self.reference();
         }
-        if self.starts_assignment() {
+        if super::starts_item(self.cursor) || self.starts_item() {
             return None;
         }
-        self.node(Kind::Scalar, Self::default_value)
+        self.node(Kind::Scalar, scalar)
     }
 
     fn native_parameter(&self) -> bool {
@@ -358,11 +381,31 @@ impl Cursor<'_, '_> {
         !name.is_empty() && name.chars().all(name_char) && !parameter.contains("||")
     }
 
-    fn starts_assignment(&self) -> bool {
+    fn starts_item(&self) -> bool {
         let mut probe = self.cursor;
-        matches!(probe.next(), Ok(Some(t)) if matches!(t.kind, Lex::Word | Lex::Quoted) && !probe.text[t.start..t.end].ends_with(".."))
-            && probe.skip_trivia() == Some(b'=')
-            && !probe.text[probe.pos..].starts_with("==")
+        let Ok(Some(first)) = probe.next() else {
+            return false;
+        };
+        if !matches!(first.kind, Lex::Word | Lex::Quoted) {
+            return false;
+        }
+        let next = probe.skip_trivia();
+        if next == Some(b'=') {
+            return !probe.text[first.start..first.end].ends_with("..")
+                && !probe.text[probe.pos..].starts_with("==");
+        }
+        if next != Some(b'!')
+            && next != Some(b':')
+            && !probe.text[first.start..first.end].contains(':')
+        {
+            return false;
+        }
+        let mut head = Cursor {
+            cursor: self.cursor,
+            events: &mut Vec::new(),
+            recovery: None,
+        };
+        head.form(first).is_some()
     }
 
     fn binding(&mut self) -> Option<()> {
@@ -503,7 +546,7 @@ impl Cursor<'_, '_> {
         if self.skip_to(b'$') && !self.native_parameter() {
             return self.reference();
         }
-        if self.starts_assignment() {
+        if self.starts_item() {
             return None;
         }
         let mut probe = self.cursor;

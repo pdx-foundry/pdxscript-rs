@@ -279,7 +279,13 @@ fn native_comparisons_and_parameters_stay_literal_next_to_build_forms() {
 
 #[test]
 fn unclosed_form_bodies_keep_aligned_siblings() {
-    for head in ["macro! f() {", "if! yes {", "for! $x in $xs {", "f! = {"] {
+    for head in [
+        "macro! f() {",
+        "if! yes {",
+        "for! $x in $xs {",
+        "for! $x in {} {",
+        "f! = {",
+    ] {
         let source = format!("{head}\n    a = 1\ntier = 2");
         let tree = parse_syntax(&source, Mode::Augmented);
         assert_eq!(tree.syntax().text().to_string(), source);
@@ -287,5 +293,33 @@ fn unclosed_form_bodies_keep_aligned_siblings() {
         assert_eq!(texts(&tree.syntax(), Kind::MissingRBrace), [""]);
         let complete = parse(&format!("{source}\n}}"));
         assert_eq!(complete.children().count(), 1);
+    }
+}
+
+#[test]
+fn native_lookahead_does_not_consume_build_syntax() {
+    let root = parse("outer = { item { if! yes {} } }");
+    assert_eq!(texts(&root, Kind::Conditional), ["if! yes {}"]);
+    let root = parse("if! yes {} else::emit! = yes if :: emit! = foo(bar) ($x) = yes $x = yes");
+    assert_eq!(
+        texts(&root, Kind::MacroCall),
+        ["else::emit! = yes", "if :: emit! = foo(bar)"]
+    );
+    assert_eq!(texts(&root, Kind::Entry), ["($x) = yes", "$x = yes"]);
+    let source = "first = yes\nif! yes {} else?= yes";
+    let tree = parse_syntax(source, Mode::Augmented);
+    assert_eq!(tree.syntax().text().to_string(), source);
+}
+
+#[test]
+fn unfinished_headers_keep_the_next_call() {
+    let tree = parse_syntax("m! =\nnext > 2", Mode::Augmented);
+    assert_eq!(tree.syntax().last_child().unwrap().text(), "next > 2");
+    for head in ["first! =", "if!", "if! $a &&", "for! $i in"] {
+        let source = format!("{head}\nnext! = yes");
+        let tree = parse_syntax(&source, Mode::Augmented);
+        assert_eq!(tree.syntax().text().to_string(), source);
+        assert!(!tree.diagnostics().is_empty());
+        assert_eq!(tree.syntax().last_child().unwrap().text(), "next! = yes");
     }
 }

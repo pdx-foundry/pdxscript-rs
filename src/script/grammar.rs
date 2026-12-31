@@ -585,21 +585,17 @@ impl<'a> Parser<'a> {
     /// the brace; otherwise a scalar followed by an anonymous body.
     fn block(&mut self, word: Lexeme, open: Lexeme) -> Result<(), Failure> {
         if self.levels.len() > 1 || !self.containers.is_empty() {
+            // A speculative read must not record a lexical failure at the
+            // bang of an augmented item.
             let after = self.next()?;
-            let after_that = match after {
-                Some(_) => self.next()?,
-                None => None,
-            };
             let entry = after.is_some_and(|t| matches!(t.kind, Lex::Word | Lex::Quoted))
-                && after_that.is_some_and(|t| matches!(t.kind, Lex::Op(_)));
-            let read: [Lexeme; 2] = [after.unwrap_or(EMPTY), after_that.unwrap_or(EMPTY)];
-            let read = &read[..usize::from(after.is_some()) + usize::from(after_that.is_some())];
+                && matches!(self.level().following(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)));
             if !entry {
                 self.scalar(word);
-                self.level().unread(open, read);
+                self.level().unread(open, after.as_slice());
                 return Ok(());
             }
-            self.level().unread_all(read);
+            self.level().unread_all(after.as_slice());
         }
         self.diagnostics.push(TapeDiagnostic {
             kind: Repair::OperatorLessEntry,
@@ -618,10 +614,12 @@ impl<'a> Parser<'a> {
             Lex::Open => self.open(false, None, token, token)?,
             Lex::Close if self.containers.len() > self.level_containers() => {
                 let open = self.containers.pop().expect("container");
-                let body = open.body;
-                self.close(open, Some(token));
-                if matches!(body, Body::Collection | Body::Conditional | Body::ElseIf) {
-                    self.after_body(body, token)?;
+                self.close(&open, Some(token));
+                if matches!(
+                    open.body,
+                    Body::Collection | Body::Conditional | Body::ElseIf
+                ) {
+                    self.after_body(open.body, open.span)?;
                 }
             }
             Lex::Close => {
@@ -787,7 +785,7 @@ impl<'a> Parser<'a> {
         );
         self.events.push(Event::Finish);
     }
-    fn close(&mut self, open: OpenContainer, token: Option<Lexeme>) {
+    fn close(&mut self, open: &OpenContainer, token: Option<Lexeme>) {
         if let Some(token) = token {
             self.leaf(Kind::RBrace, token);
         } else {
@@ -840,7 +838,13 @@ impl<'a> Parser<'a> {
         key_token: Lexeme,
         open: Lexeme,
     ) -> Result<(), Failure> {
-        self.open_body(Body::Block, keyed, header, key_token, open)
+        self.open_body(
+            Body::Block,
+            keyed,
+            header,
+            key_token.start..key_token.end,
+            open,
+        )
     }
 
     fn open_body(
@@ -848,7 +852,7 @@ impl<'a> Parser<'a> {
         body: Body,
         keyed: bool,
         header: Option<Lexeme>,
-        key_token: Lexeme,
+        span: Range<usize>,
         open: Lexeme,
     ) -> Result<(), Failure> {
         if self.depth() >= MAX_NESTING_DEPTH {
@@ -871,7 +875,7 @@ impl<'a> Parser<'a> {
             body,
             keyed,
             headed: header.is_some(),
-            span: key_token.start..key_token.end,
+            span,
             sibling: None,
         });
         Ok(())
@@ -906,7 +910,7 @@ impl<'a> Parser<'a> {
                 });
                 let sibling = open.sibling;
                 let end = self.events.len();
-                self.close(open, None);
+                self.close(&open, None);
                 if let Some((index, _)) = sibling {
                     let added = self.events.len() - end;
                     self.events[index..].rotate_right(added);
