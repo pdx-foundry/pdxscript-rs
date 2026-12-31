@@ -333,7 +333,19 @@ struct RegionMark {
     diagnostics: usize,
     containers: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Body {
+    Block,
+    Build,
+    Arguments,
+    Collection,
+    Conditional,
+    ElseIf,
+    Else,
+}
+
 struct OpenContainer {
+    body: Body,
     keyed: bool,
     headed: bool,
     span: Range<usize>,
@@ -429,8 +441,14 @@ impl<'a> Parser<'a> {
                     None => return Ok(()),
                 },
             };
+            if self.mode == Mode::Augmented && self.in_arguments() && first.kind != Lex::Close {
+                self.check_argument(first);
+            }
             if !matches!(first.kind, Lex::Word | Lex::Quoted) {
                 self.item(first)?;
+                continue;
+            }
+            if self.mode == Mode::Augmented && self.build_item(first)? {
                 continue;
             }
             if self.mode == Mode::Augmented && self.depth() == 0 && self.function(first)? {
@@ -457,7 +475,10 @@ impl<'a> Parser<'a> {
                         missing_value(self)?;
                         continue;
                     };
-                    let next_key = matches!(value.kind, Lex::Word | Lex::Quoted)
+                    let group =
+                        self.mode == Mode::Augmented && self.source[value.start..].starts_with('(');
+                    let next_key = !group
+                        && matches!(value.kind, Lex::Word | Lex::Quoted)
                         && matches!(self.level().following(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)));
                     if next_key || matches!(value.kind, Lex::Close | Lex::Region { .. }) {
                         missing_value(self)?;
@@ -472,10 +493,19 @@ impl<'a> Parser<'a> {
                         self.bad_item(tokens, self.invalid_kind(value), "Expected a value")?;
                         continue;
                     }
-                    if value.kind == Lex::Open {
+                    if value.kind == Lex::Open
+                        || self
+                            .containers
+                            .last()
+                            .is_some_and(|c| c.body != Body::Block)
+                    {
                         self.mark_sibling(first);
                     }
                     self.key(first, marker, Some(second));
+                    if self.mode == Mode::Augmented && self.build_value(value) {
+                        self.events.push(Event::Finish);
+                        continue;
+                    }
                     match value.kind {
                         Lex::Open => self.open(true, None, first, value)?,
                         Lex::Word => match self.next()? {
@@ -588,7 +618,11 @@ impl<'a> Parser<'a> {
             Lex::Open => self.open(false, None, token, token)?,
             Lex::Close if self.containers.len() > self.level_containers() => {
                 let open = self.containers.pop().expect("container");
+                let body = open.body;
                 self.close(open, Some(token));
+                if matches!(body, Body::Collection | Body::Conditional | Body::ElseIf) {
+                    self.after_body(body, token)?;
+                }
             }
             Lex::Close => {
                 self.start(Kind::Error, token.start);
@@ -767,7 +801,14 @@ impl<'a> Parser<'a> {
         if open.headed {
             self.events.push(Event::Finish);
         }
-        if open.keyed {
+        if matches!(open.body, Body::ElseIf | Body::Else) {
+            self.events.push(Event::Finish);
+        }
+        let continues = matches!(
+            open.body,
+            Body::Conditional | Body::ElseIf | Body::Collection
+        );
+        if open.keyed && (token.is_none() || !continues) {
             self.events.push(Event::Finish);
         }
     }
@@ -799,6 +840,17 @@ impl<'a> Parser<'a> {
         key_token: Lexeme,
         open: Lexeme,
     ) -> Result<(), Failure> {
+        self.open_body(Body::Block, keyed, header, key_token, open)
+    }
+
+    fn open_body(
+        &mut self,
+        body: Body,
+        keyed: bool,
+        header: Option<Lexeme>,
+        key_token: Lexeme,
+        open: Lexeme,
+    ) -> Result<(), Failure> {
         if self.depth() >= MAX_NESTING_DEPTH {
             return Err(self.nesting_failure());
         }
@@ -806,9 +858,17 @@ impl<'a> Parser<'a> {
             self.start(Kind::HeadedBlock, header.start);
             self.scalar(header);
         }
-        self.start(Kind::Block, open.start);
+        self.start(
+            match body {
+                Body::Arguments => Kind::Arguments,
+                Body::Collection => Kind::Collection,
+                _ => Kind::Block,
+            },
+            open.start,
+        );
         self.leaf(Kind::LBrace, open);
         self.containers.push(OpenContainer {
+            body,
             keyed,
             headed: header.is_some(),
             span: key_token.start..key_token.end,

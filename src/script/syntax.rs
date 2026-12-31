@@ -10,7 +10,7 @@ use std::ops::Range;
 pub enum Mode {
     /// Native game and mod scripts.
     Plain,
-    /// Feature modules with registry markers, scope casts and scripted functions.
+    /// Feature modules with registry markers, scope casts scripted functions and build-time forms.
     Augmented,
 }
 
@@ -73,7 +73,42 @@ kinds!(
     Comma,
     Question,
     MissingRParen,
-    MissingBody
+    MissingBody,
+    Macro,
+    Pub,
+    MacroKeyword,
+    MacroParameter,
+    Variable,
+    Dollar,
+    Reference,
+    Dot,
+    MacroCall,
+    Label,
+    Path,
+    PathSeparator,
+    Bang,
+    Arguments,
+    Loop,
+    ForKeyword,
+    Binding,
+    Discard,
+    InKeyword,
+    Collection,
+    Range,
+    ExclusiveRange,
+    InclusiveRange,
+    Conditional,
+    IfKeyword,
+    ElseIf,
+    Else,
+    ElseIfKeyword,
+    ElseKeyword,
+    Break,
+    Continue,
+    ControlKeyword,
+    Parenthesized,
+    UnaryExpression,
+    BinaryExpression
 );
 
 /// Rowan language for game script.
@@ -342,6 +377,8 @@ impl Parameter {
     }
 }
 
+view!(Reference);
+view!(Parenthesized);
 view!(Scalar);
 view!(HeadedBlock);
 view!(Region);
@@ -405,7 +442,7 @@ impl Entry {
         self.0.children().find_map(Value::cast)
     }
 }
-/// Native entry value.
+/// Entry or parameter value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     /// A word, quoted string or inline math.
@@ -414,6 +451,10 @@ pub enum Value {
     Block(Block),
     /// A header and its braced body.
     HeadedBlock(HeadedBlock),
+    /// Compiler variable with optional field access.
+    Reference(Reference),
+    /// Parenthesized build-time expression.
+    Parenthesized(Parenthesized),
 }
 impl Value {
     fn cast(node: SyntaxNode) -> Option<Self> {
@@ -421,6 +462,8 @@ impl Value {
             Kind::Scalar => Value::Scalar(Scalar(node)),
             Kind::Block => Value::Block(Block(node)),
             Kind::HeadedBlock => Value::HeadedBlock(HeadedBlock(node)),
+            Kind::Reference => Value::Reference(Reference(node)),
+            Kind::Parenthesized => Value::Parenthesized(Parenthesized(node)),
             _ => return None,
         })
     }
@@ -431,6 +474,8 @@ impl Value {
             Self::Scalar(s) => s.syntax(),
             Self::Block(b) => b.syntax(),
             Self::HeadedBlock(h) => h.syntax(),
+            Self::Reference(r) => r.syntax(),
+            Self::Parenthesized(p) => p.syntax(),
         }
     }
 }
