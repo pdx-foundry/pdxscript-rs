@@ -27,11 +27,19 @@ let document = tree.to_document("example.txt")?;
 # Ok::<(), pdxscript::SyntaxError>(())
 ```
 
-For a `.pdx` module, select `Mode::Augmented` to read registry markers, scope casts
-and top-level scripted functions. A cast such as `from as country = {}` puts a
+For a `.pdx` module, select `Mode::Augmented` to read registry markers, scope casts,
+scripted functions and build-time forms. A cast such as `from as country = {}` puts a
 `ScopeCast` between the key and operator. Read it with `entry.scope_cast()`.
 Use `root.functions()` for scripted trigger and effect declarations. Each function
 exposes its keyword, name, scope slots, parameters and ordinary script block.
+
+Use `root.items()` or `block.items()` to find build-time forms. A top-level
+`pub macro! study($tech) { ... }` produces a `Macro` node. A call such as
+`id: research::study! = $tech` produces a `MacroCall` with a label, path and
+reference. Loops, conditions and loop control use `Loop`, `Conditional`, `Break`
+and `Continue`. A loop over a range has a `Range` child with both bounds.
+Entry values can be `Value::Reference` or `Value::Parenthesized`. Native
+`$FLAG$`, quoted text and inline math stay scalar. Parsing performs no expansion.
 
 For a registry marker such as `tech_x: technology = {}`,
 the colon must touch the key and trivia must separate it from the kind.

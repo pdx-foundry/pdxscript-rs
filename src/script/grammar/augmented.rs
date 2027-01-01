@@ -4,6 +4,8 @@ use super::{
     TapeDiagnostic,
 };
 
+mod build;
+
 impl Parser<'_> {
     pub(super) fn scope_cast(&mut self, key: Lexeme, keyword: Lexeme) -> Result<bool, Failure> {
         let mut probe = Lexer::new(self.level().lexer.text, keyword.end, keyword.line);
@@ -13,7 +15,7 @@ impl Parser<'_> {
 
         self.level().lexer = probe;
         self.level().replay_len = 0;
-        self.mark_sibling(key);
+        self.mark_sibling(key, self.events.len());
         self.start_entry(key);
         self.start(Kind::ScopeCast, keyword.start);
         self.leaf(Kind::As, keyword);
@@ -35,7 +37,7 @@ impl Parser<'_> {
 
     pub(super) fn function(&mut self, keyword: Lexeme) -> Result<bool, Failure> {
         let checkpoint = self.events.len();
-        let Some(mut signature) = Signature::begin(self.source, keyword, &mut self.events) else {
+        let Some(mut signature) = Cursor::begin(self.source, keyword, &mut self.events) else {
             return Ok(false);
         };
         let paren = signature.cursor.pos;
@@ -117,7 +119,7 @@ fn starts_item(mut probe: Lexer<'_>) -> bool {
     if !matches!(key.kind, Lex::Word | Lex::Quoted) {
         return false;
     }
-    if Signature::begin(probe.text, key, &mut Vec::new()).is_some() {
+    if Cursor::begin(probe.text, key, &mut Vec::new()).is_some() {
         return true;
     }
     let Ok(Some(next)) = probe.next() else {
@@ -140,8 +142,8 @@ fn name_char(ch: char) -> bool {
 }
 
 // Native words may contain commas, colons, pipes and parentheses. Split them
-// only while reading a declaration, leaving the native lexer unchanged.
-struct Signature<'a, 'e> {
+// only while reading augmented syntax, leaving the native lexer unchanged.
+struct Cursor<'a, 'e> {
     cursor: Lexer<'a>,
     events: &'e mut Vec<Event>,
     recovery: Option<Resume<'a>>,
@@ -153,7 +155,7 @@ struct Resume<'a> {
     in_parameter: bool,
 }
 
-impl<'a, 'e> Signature<'a, 'e> {
+impl<'a, 'e> Cursor<'a, 'e> {
     // Stop at the opening parenthesis so recovery can recognize a sibling
     // declaration without descending into its parameter list.
     fn begin(source: &'a str, keyword: Lexeme, events: &'e mut Vec<Event>) -> Option<Self> {
@@ -177,7 +179,7 @@ impl<'a, 'e> Signature<'a, 'e> {
         let checkpoint = events.len();
         events.push(Event::Start(Kind::Function, keyword.start));
         events.push(Event::Token(kind, keyword.start..keyword.end));
-        let mut signature = Signature {
+        let mut signature = Cursor {
             cursor,
             recovery: None,
             events,
@@ -223,17 +225,7 @@ impl<'a, 'e> Signature<'a, 'e> {
     }
 
     fn name(&mut self) -> Option<()> {
-        self.cursor.skip_trivia();
-        let start = self.cursor.pos;
-        let rest = &self.cursor.text[start..];
-        let len = rest.find(|ch| !name_char(ch)).unwrap_or(rest.len());
-        if len == 0 {
-            return None;
-        }
-        self.cursor.pos += len;
-        self.events
-            .push(Event::Token(Kind::Name, start..self.cursor.pos));
-        Some(())
+        self.word(Kind::Name)
     }
 
     fn node(&mut self, kind: Kind, parse: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
@@ -354,6 +346,12 @@ impl<'a, 'e> Signature<'a, 'e> {
         let mut end = self.cursor;
         let mut depth = 0;
         loop {
+            // A standalone bang belongs to an augmented item. The bounded
+            // parse below validates its placement.
+            if end.skip_trivia() == Some(b'!') {
+                end.pos += 1;
+                continue;
+            }
             match end.next().ok()??.kind {
                 Lex::Open => depth += 1,
                 Lex::Close => depth -= 1,
