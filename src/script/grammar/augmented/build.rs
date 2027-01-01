@@ -1,7 +1,7 @@
 //! Build-time heads and values. Braced bodies use the ordinary container stack.
 use super::super::{
     Body, Event, Failure, Kind, Lex, Lexeme, Lexer, MAX_NESTING_DEPTH, Parser, Repair,
-    TapeDiagnostic,
+    TapeDiagnostic, is_param_name,
 };
 use super::{Cursor, name_char, signature_end};
 use std::ops::Range;
@@ -57,18 +57,18 @@ impl<'a> Parser<'a> {
         let module = self.depth() == 0;
         let checkpoint = self.events.len();
         let mut head = self.cursor(first);
+        let before = head.cursor;
         if let Some(kind) = head.form(first) {
             let result = head.header(kind, module);
             let lexer = head.cursor;
+            self.mark_sibling(first, checkpoint);
             self.resume(lexer);
             self.finish_head(first.start..first.end, result)?;
             return Ok(true);
         }
         self.events.truncate(checkpoint);
-        if (self.source[first.start..first.end].ends_with(')')
-            || self.source[first.start..].starts_with('$'))
-            && matches!(self.level().following(), Ok(Some(t)) if matches!(t.kind, Lex::Op(_)))
-        {
+        let word = &self.source[first.start..first.end];
+        if (word.ends_with(')') || word.starts_with('$')) && super::starts_item(before) {
             return Ok(false);
         }
         Ok(self.build_value(first))
@@ -357,28 +357,23 @@ impl Cursor<'_, '_> {
         if self.skip_to(b'(') {
             return self.group();
         }
-        if self.skip_to(b'$') && !self.native_parameter() {
+        if self.skip_to(b'$') {
+            // Use this value's scalar boundaries. A parameter default ends at
+            // a comma or closing parenthesis, while a call can include both.
+            let before = self.cursor;
+            let checkpoint = self.events.len();
+            self.node(Kind::Scalar, scalar)?;
+            if native_parameter(&before.text[before.pos..self.cursor.pos]) {
+                return Some(());
+            }
+            self.events.truncate(checkpoint);
+            self.cursor = before;
             return self.reference();
         }
         if super::starts_item(self.cursor) || self.starts_item() {
             return None;
         }
         self.node(Kind::Scalar, scalar)
-    }
-
-    fn native_parameter(&self) -> bool {
-        let mut probe = self.cursor;
-        let Ok(Some(token)) = probe.next() else {
-            return false;
-        };
-        let word = &probe.text[token.start + 1..token.end];
-        let Some((parameter, _)) = word.split_once('$') else {
-            return false;
-        };
-        let name = parameter
-            .split_once('|')
-            .map_or(parameter, |(name, _)| name);
-        !name.is_empty() && name.chars().all(name_char) && !parameter.contains("||")
     }
 
     fn starts_item(&self) -> bool {
@@ -441,6 +436,16 @@ impl Cursor<'_, '_> {
         }
         Some(Body::Build)
     }
+}
+
+fn native_parameter(word: &str) -> bool {
+    let Some((parameter, _)) = word.strip_prefix('$').and_then(|s| s.split_once('$')) else {
+        return false;
+    };
+    let name = parameter
+        .split_once('|')
+        .map_or(parameter, |(name, _)| name);
+    is_param_name(name)
 }
 
 // Keep grouping and negation on an explicit stack, just like script blocks.
@@ -543,9 +548,6 @@ impl Cursor<'_, '_> {
     }
 
     fn operand(&mut self) -> Option<()> {
-        if self.skip_to(b'$') && !self.native_parameter() {
-            return self.reference();
-        }
         if self.starts_item() {
             return None;
         }
@@ -562,6 +564,9 @@ impl Cursor<'_, '_> {
                     .unwrap_or(word.len());
                 if len == 0 {
                     return None;
+                }
+                if word.starts_with('$') && !native_parameter(&word[..len]) {
+                    return self.reference();
                 }
                 (Kind::Word, token.start + len)
             }

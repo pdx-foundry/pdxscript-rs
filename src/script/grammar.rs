@@ -499,7 +499,7 @@ impl<'a> Parser<'a> {
                             .last()
                             .is_some_and(|c| c.body != Body::Block)
                     {
-                        self.mark_sibling(first);
+                        self.mark_sibling(first, self.events.len());
                     }
                     self.key(first, marker, Some(second));
                     if self.mode == Mode::Augmented && self.build_value(value) {
@@ -534,7 +534,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Lex::Open if let Some(Marker::Named(name)) = marker => {
-                    self.mark_sibling(first);
+                    self.mark_sibling(first, self.events.len());
                     self.diagnostics.push(TapeDiagnostic {
                         kind: Repair::OperatorLessEntry,
                         span: name.start..name.end,
@@ -683,7 +683,7 @@ impl<'a> Parser<'a> {
     }
 
     // Only use alignment if EOF proves that this parent has no closing brace.
-    fn mark_sibling(&mut self, key: Lexeme) {
+    fn mark_sibling(&mut self, key: Lexeme, checkpoint: usize) {
         if self.levels.len() != 1 {
             return;
         }
@@ -705,7 +705,7 @@ impl<'a> Parser<'a> {
         }
         let prefix = indent(key.start);
         if prefix.trim().is_empty() && prefix == indent(parent.span.start) {
-            parent.sibling = Some((self.events.len(), key.start));
+            parent.sibling = Some((checkpoint, key.start));
         }
     }
 

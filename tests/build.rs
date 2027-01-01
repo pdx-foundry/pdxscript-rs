@@ -297,6 +297,63 @@ fn unclosed_form_bodies_keep_aligned_siblings() {
 }
 
 #[test]
+fn aligned_build_forms_recover_only_in_unclosed_bodies() {
+    for (item, kind) in [
+        ("next! = yes", Kind::MacroCall),
+        ("$id: m::next! = {}", Kind::MacroCall),
+        ("if! yes {} else! {}", Kind::Conditional),
+        ("for! $i in {} {}", Kind::Loop),
+    ] {
+        let source = format!("macro! f() {{\n    a = 1\n{item}");
+        let tree = parse_syntax(&source, Mode::Augmented);
+        let root = tree.syntax();
+        assert_eq!(root.text().to_string(), source);
+        assert_eq!(kinds(&root), [Kind::Macro, kind]);
+        assert_eq!(root.last_child().unwrap().text(), item);
+        assert_eq!(texts(&root, Kind::MissingRBrace), [""]);
+
+        let complete = parse(&format!("{source}\n}}"));
+        assert_eq!(kinds(&complete), [Kind::Macro]);
+        assert_eq!(texts(&complete, kind), [item]);
+    }
+}
+
+#[test]
+fn native_parameter_punctuation_survives_in_build_values() {
+    for param in ["$MY-PARAM$", "$MY.PARAM$", "$MY.PARAM|no$", "$scope:KEY$"] {
+        let root = parse(&format!("call! = {param}"));
+        assert_eq!(kinds(&root), [Kind::MacroCall]);
+        assert_eq!(texts(&root, Kind::Scalar), [param]);
+        assert!(texts(&root, Kind::Reference).is_empty());
+
+        let root = parse(&format!(
+            "macro! f($x={param}) {{ if! {param} == $x {{}} }}"
+        ));
+        assert_eq!(texts(&root, Kind::Scalar), [param, param]);
+        assert_eq!(texts(&root, Kind::Reference), ["$x"]);
+    }
+    let root = parse("macro! f($x=$a.b,$y=$c) { if! $x&&$y||$z {} }");
+    assert_eq!(
+        texts(&root, Kind::Reference),
+        ["$a.b", "$c", "$x", "$y", "$z"]
+    );
+}
+
+#[test]
+fn scope_casts_take_precedence_over_standalone_build_values() {
+    for key in ["$x", "($x)"] {
+        let source = format!("{key} as country = {{}}");
+        let root = parse(&source);
+        assert_eq!(kinds(&root), [Kind::Entry]);
+        assert_eq!(texts(&root, Kind::Key), [key]);
+        assert_eq!(texts(&root, Kind::ScopeCast), ["as country"]);
+    }
+    let list = parse("list = { $x as country ($x) }");
+    assert_eq!(texts(&list, Kind::Reference), ["$x", "$x"]);
+    assert!(texts(&list, Kind::ScopeCast).is_empty());
+}
+
+#[test]
 fn native_lookahead_does_not_consume_build_syntax() {
     let root = parse("outer = { item { if! yes {} } }");
     assert_eq!(texts(&root, Kind::Conditional), ["if! yes {}"]);

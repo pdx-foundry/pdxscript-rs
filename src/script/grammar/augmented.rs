@@ -15,7 +15,7 @@ impl Parser<'_> {
 
         self.level().lexer = probe;
         self.level().replay_len = 0;
-        self.mark_sibling(key);
+        self.mark_sibling(key, self.events.len());
         self.start_entry(key);
         self.start(Kind::ScopeCast, keyword.start);
         self.leaf(Kind::As, keyword);
